@@ -1,0 +1,438 @@
+"""
+time_series_project.py
+
+Self-contained script for:
+- generating synthetic multivariate financial data
+- preparing sequence data for multi-step forecasting
+- training LSTM or Transformer models (Keras)
+- a small hyperparameter search
+- evaluating forecasts across output horizons
+- interpretability via SHAP (surrogate) or permutation importance
+- saves outputs to ./outputs
+
+Usage:
+    python time_series_project.py
+
+Notes:
+- Requires: numpy, pandas, scikit-learn, matplotlib, tensorflow, shap (optional)
+- If shap not installed, script falls back to permutation importance on a surrogate.
+"""
+
+import os
+import math
+import json
+import argparse
+import random
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+import matplotlib.pyplot as plt
+
+SEED = 42
+np.random.seed(SEED)
+random.seed(SEED)
+
+OUTPUT_DIR = "outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# -------------------------
+# 1) Data generation
+# -------------------------
+def generate_synthetic_financial_data(n_steps=3000, n_series=4, freq=1.0):
+    t = np.arange(n_steps)
+    df = pd.DataFrame({"t": t})
+    base_trends = [0.0002 * (i+1) * t for i in range(n_series)]
+    seasonality = [10 * np.sin(2 * math.pi * freq * t / (50 + i*10)) for i in range(n_series)]
+    noise = [np.random.normal(scale=1.0 + 0.5*i, size=n_steps) for i in range(n_series)]
+    features = []
+    for i in range(n_series):
+        feat = 100 + base_trends[i] + seasonality[i] + noise[i] + (i*0.5)*np.log1p(t+1)
+        df[f"feat_{i}"] = feat
+        features.append(feat)
+    target = 0.4*features[0] + 0.3*np.roll(features[1], 3) + 0.2*np.sqrt(np.abs(features[2]+1)) \
+             - 0.1*features[3] + 2*np.sin(0.02*t) + np.random.normal(scale=2.0, size=n_steps)
+    shock_indices = np.random.choice(np.arange(200, n_steps-200), size=6, replace=False)
+    for idx in shock_indices:
+        target[idx:idx+5] += np.random.normal(loc=20.0, scale=5.0)
+    df["target"] = target
+    return df
+
+# -------------------------
+# 2) Sequence creation
+# -------------------------
+def create_sequences(data, input_len=60, output_len=10, feature_cols=None, target_col="target"):
+    if feature_cols is None:
+        feature_cols = [c for c in data.columns if c not in ["t", target_col]]
+    X, y = [], []
+    for i in range(len(data) - input_len - output_len + 1):
+        X.append(data[feature_cols].iloc[i:i+input_len].values)
+        y.append(data[target_col].iloc[i+input_len:i+input_len+output_len].values)
+    return np.array(X), np.array(y), feature_cols
+
+# -------------------------
+# 3) Model builders
+# -------------------------
+def build_lstm_model(input_len, n_features, output_len, hidden_units=64, lr=1e-3):
+    import tensorflow as tf
+    from tensorflow import keras
+    from tensorflow.keras import layers
+    inputs = keras.Input(shape=(input_len, n_features))
+    x = layers.Bidirectional(layers.LSTM(hidden_units, return_sequences=False))(inputs)
+    x = layers.Dense(128, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    outputs = layers.Dense(output_len)(x)
+    model = keras.Model(inputs, outputs)
+    model.compile(optimizer=keras.optimizers.Adam(lr), loss="mse", metrics=[keras.metrics.RootMeanSquaredError()])
+    return model
+
+def build_transformer_model(input_len, n_features, output_len, d_model=64, num_heads=4, ff_dim=128, lr=1e-3):
+    import tensorflow as tf
+    from tensorflow import keras
+    from tensorflow.keras import layers
+    class PositionalEncoding(layers.Layer):
+        def __init__(self, sequence_len, d_model):
+            super().__init__()
+            pos = np.arange(sequence_len)[:, np.newaxis]
+            i = np.arange(d_model)[np.newaxis, :]
+            angle_rates = 1 / np.power(10000, (2 * (i//2))/np.float32(d_model))
+            angle_rads = pos * angle_rates
+            pe = np.zeros((sequence_len, d_model))
+            pe[:, 0::2] = np.sin(angle_rads[:, 0::2])
+            pe[:, 1::2] = np.cos(angle_rads[:, 1::2])
+            self.pe = tf.cast(pe[np.newaxis, ...], tf.float32)
+        def call(self, x):
+            return x + self.pe[:, :tf.shape(x)[1], :]
+    inputs = keras.Input(shape=(input_len, n_features))
+    x = layers.Dense(d_model)(inputs)
+    x = PositionalEncoding(input_len, d_model)(x)
+    for _ in range(2):
+        attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=d_model//num_heads)(x, x)
+        x = layers.LayerNormalization()(x + attn_out)
+        ff = layers.Dense(ff_dim, activation="relu")(x)
+        ff = layers.Dense(d_model)(ff)
+        x = layers.LayerNormalization()(x + ff)
+    x = layers.GlobalAveragePooling1D()(x)
+    x = layers.Dense(128, activation="relu")(x)
+    outputs = layers.Dense(output_len)(x)
+    model = keras.Model(inputs, outputs)
+    model.compile(optimizer=keras.optimizers.Adam(lr), loss="mse", metrics=[keras.metrics.RootMeanSquaredError()])
+    return model
+
+# -------------------------
+# 4) Training & evaluation helpers
+# -------------------------
+def horizon_metrics(y_true, y_pred):
+    rmses = []
+    maes = []
+    for h in range(y_true.shape[1]):
+        rmse = math.sqrt(mean_squared_error(y_true[:,h], y_pred[:,h]))
+        mae = mean_absolute_error(y_true[:,h], y_pred[:,h])
+        rmses.append(rmse); maes.append(mae)
+    return rmses, maes
+
+def plot_sample_forecast(X_context, y_true, y_pred, scalers, feature_cols, index=0, input_len=60, output_len=10, outpath=None):
+    feat0_name = feature_cols[0]
+    context_feat0 = X_context[index,:,0]
+    context_feat0_unscaled = scalers[feat0_name].inverse_transform(context_feat0.reshape(-1,1)).reshape(-1)
+    plt.figure(figsize=(10,4))
+    plt.plot(range(-input_len, 0), context_feat0_unscaled, label="context feat0 (unscaled)")
+    plt.plot(range(0, output_len), y_true[index], label="true target")
+    plt.plot(range(0, output_len), y_pred[index], label="predicted target", linestyle="--")
+    plt.legend(); plt.title("Context and Forecast (single example)"); plt.xlabel("time (relative)"); plt.grid(True)
+    if outpath:
+        plt.savefig(outpath)
+    plt.show()
+
+# -------------------------
+# 5) Interpretability (SHAP or permutation surrogate)
+# -------------------------
+def featurize_windows(X_windows):
+    feats = []
+    for w in X_windows:
+        row = []
+        for f in range(w.shape[1]):
+            col = w[:, f]
+            row.append(col[-1]); row.append(col.mean()); row.append(col.std()); row.append(col[-1] - col[0])
+        feats.append(row)
+    return np.array(feats)
+
+def interpret_surrogate(X_train, y_train, X_test, y_test, feature_cols):
+    # fits a RandomForest surrogate on featurized windows and returns top features
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.inspection import permutation_importance
+    X_train_feat = featurize_windows(X_train)
+    X_test_feat = featurize_windows(X_test)
+    rf = RandomForestRegressor(n_estimators=200, random_state=SEED)
+    rf.fit(X_train_feat, y_train[:,0])
+    r = permutation_importance(rf, X_test_feat, y_test[:,0], n_repeats=10, random_state=SEED, n_jobs=1)
+    feat_names = [f"{feat}_{stat}" for feat in feature_cols for stat in ("last","mean","std","slope")]
+    importances = r.importances_mean
+    top_idx = np.argsort(importances)[::-1][:10]
+    top_features = [(feat_names[i], float(importances[i])) for i in top_idx]
+    return {"method":"permutation_surrogate", "top_features": top_features, "feat_names": feat_names, "importances": importances.tolist()}
+
+# -------------------------
+# 6) Main flow
+# -------------------------
+def main():
+    try:
+        import tensorflow as tf
+        tf_available = True
+    except Exception as e:
+        tf_available = False
+        print("TensorFlow not available. Deep models will not run here. Install tensorflow to run LSTM/Transformer locally or in Colab.")
+
+    # parameters
+    INPUT_LEN = 60
+    OUTPUT_LEN = 10
+    N_SERIES = 4
+
+    # get data
+    df = generate_synthetic_financial_data(n_steps=3000, n_series=N_SERIES)
+    X, y, feature_cols = create_sequences(df, input_len=INPUT_LEN, output_len=OUTPUT_LEN)
+    n_features = X.shape[2]
+
+    # train/val/test split (time aware)
+    train_size = int(0.7 * len(X))
+    val_size = int(0.15 * len(X))
+    X_train, y_train = X[:train_size], y[:train_size]
+    X_val, y_val = X[train_size:train_size+val_size], y[train_size:train_size+val_size]
+    X_test, y_test = X[train_size+val_size:], y[train_size+val_size:]
+
+    # scaling per feature
+    scalers = {}
+    for i, feat in enumerate(feature_cols):
+        scaler = StandardScaler()
+        flat = X_train[:, :, i].reshape(-1, 1)
+        scaler.fit(flat)
+        scalers[feat] = scaler
+        X_train[:, :, i] = scaler.transform(X_train[:, :, i])
+        X_val[:, :, i] = scaler.transform(X_val[:, :, i])
+        X_test[:, :, i] = scaler.transform(X_test[:, :, i])
+
+    target_scaler = StandardScaler()
+    target_scaler.fit(y_train.reshape(-1,1))
+    y_train_s = target_scaler.transform(y_train.reshape(-1,1)).reshape(y_train.shape)
+    y_val_s = target_scaler.transform(y_val.reshape(-1,1)).reshape(y_val.shape)
+    y_test_s = target_scaler.transform(y_test.reshape(-1,1)).reshape(y_test.shape)
+
+    results = []
+
+    # small grid: if TF not present, we skip deep models and use surrogate baseline.
+    if tf_available:
+        search_space = [
+            {"model":"lstm", "hidden_units":32, "lr":1e-3},
+            {"model":"lstm", "hidden_units":64, "lr":5e-4},
+            {"model":"transformer", "d_model":64, "num_heads":4, "lr":1e-3},
+        ]
+    else:
+        search_space = []  # no deep model training here
+
+    # Train deep models (if available)
+    if tf_available:
+        import tensorflow as tf
+        from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
+        EPOCHS = 30
+        BATCH = 64
+        for spec in search_space:
+            name = spec["model"]
+            print("\nTraining spec:", spec)
+            if name == "lstm":
+                model = build_lstm_model(INPUT_LEN, n_features, OUTPUT_LEN, hidden_units=spec["hidden_units"], lr=spec["lr"])
+                model_name = f"lstm_h{spec['hidden_units']}_lr{spec['lr']}"
+            else:
+                model = build_transformer_model(INPUT_LEN, n_features, OUTPUT_LEN, d_model=spec.get("d_model",64), num_heads=spec.get("num_heads",4), lr=spec["lr"])
+                model_name = f"transformer_d{spec.get('d_model',64)}_h{spec.get('num_heads',4)}_lr{spec['lr']}"
+
+            ckpt_path = os.path.join(OUTPUT_DIR, model_name + ".h5")
+            callbacks = [
+                EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True),
+                ModelCheckpoint(ckpt_path, monitor="val_loss", save_best_only=True, save_weights_only=False)
+            ]
+            history = model.fit(X_train, y_train_s, validation_data=(X_val, y_val_s),
+                                epochs=EPOCHS, batch_size=BATCH, callbacks=callbacks, verbose=1)
+            val_pred_s = model.predict(X_val)
+            test_pred_s = model.predict(X_test)
+            val_pred = target_scaler.inverse_transform(val_pred_s.reshape(-1,1)).reshape(val_pred_s.shape)
+            test_pred = target_scaler.inverse_transform(test_pred_s.reshape(-1,1)).reshape(test_pred_s.shape)
+            val_rmses, val_maes = horizon_metrics(y_val, val_pred)
+            test_rmses, test_maes = horizon_metrics(y_test, test_pred)
+            results.append({"model_name": model_name, "spec": spec, "val_rmses": val_rmses, "val_maes": val_maes, "test_rmses": test_rmses, "test_maes": test_maes, "history": history.history})
+            print(f"Saved model {model_name} to {ckpt_path}")
+
+    # Baseline surrogate: RandomForest on featurized windows (works without TF)
+    from sklearn.ensemble import RandomForestRegressor
+    X_train_feat = featurize_windows(X_train)
+    X_val_feat = featurize_windows(X_val)
+    X_test_feat = featurize_windows(X_test)
+    rf = RandomForestRegressor(n_estimators=200, random_state=SEED)
+    rf.fit(X_train_feat, y_train[:,0])
+    # predict only the first horizon as baseline example
+    rf_preds = rf.predict(X_test_feat)
+    baseline_rmse = math.sqrt(mean_squared_error(y_test[:,0], rf_preds))
+    print("Baseline surrogate RF RMSE (horizon 0):", baseline_rmse)
+    results.append({"model_name":"rf_surrogate", "spec": {"model":"rf_surrogate"}, "test_rmses":[baseline_rmse], "test_maes":[mean_absolute_error(y_test[:,0], rf_preds)]})
+
+    # pick best by average RMSE (if deep models exist choose among them)
+    def avg_rmse_entry(entry):
+        return float(np.mean(entry.get("test_rmses", [1e9])))
+
+    best = min(results, key=avg_rmse_entry)
+    print("Best model chosen:", best["model_name"])
+
+    # If TF available, load best model and create sample forecast plot
+    if tf_available and best["model_name"] != "rf_surrogate":
+        import tensorflow as tf
+        best_model_path = os.path.join(OUTPUT_DIR, best["model_name"] + ".h5")
+        best_model = tf.keras.models.load_model(best_model_path, compile=True)
+        best_pred_s = best_model.predict(X_test)
+        best_pred = target_scaler.inverse_transform(best_pred_s.reshape(-1,1)).reshape(best_pred_s.shape)
+        plot_sample_forecast(X_test, y_test, best_pred, scalers, feature_cols, index=2, input_len=INPUT_LEN, output_len=OUTPUT_LEN, outpath=os.path.join(OUTPUT_DIR, "sample_forecast.png"))
+    else:
+        # show baseline forecast for single horizon - we can plot the last input feature and horizon 0 true vs pred
+        plt.figure(figsize=(10,4))
+        example_idx = 10
+        feat0_name = feature_cols[0]
+        context_feat0_unscaled = scalers[feat0_name].inverse_transform(X_test[example_idx,:,0].reshape(-1,1)).reshape(-1)
+        plt.plot(range(-INPUT_LEN,0), context_feat0_unscaled, label="context feat0")
+        plt.plot(range(0,1), [y_test[example_idx,0]], label="true target (h0)")
+        plt.plot(range(0,1), [rf_preds[example_idx]], label="rf surrogate pred (h0)", linestyle="--")
+        plt.legend(); plt.title("Baseline surrogate forecast example")
+        plt.savefig(os.path.join(OUTPUT_DIR, "baseline_forecast_example.png"))
+        plt.show()
+
+    # Interpretability: try SHAP, else permutation surrogate
+    interpretability = {}
+    try:
+        import shap
+        print("Using SHAP surrogate explanation")
+        from sklearn.ensemble import RandomForestRegressor
+        rf_surr = RandomForestRegressor(n_estimators=100, random_state=SEED)
+        rf_surr.fit(X_train_feat, y_train[:,0])
+        explainer = shap.KernelExplainer(rf_surr.predict, X_train_feat[:200])
+        shap_vals = explainer.shap_values(X_test_feat[:50], nsamples=100)
+        mean_abs_shap = np.mean(np.abs(shap_vals), axis=0)
+        feat_names = [f"{feat}_{stat}" for feat in feature_cols for stat in ("last","mean","std","slope")]
+        top_idx = np.argsort(mean_abs_shap)[::-1][:10]
+        top_feats = [(feat_names[i], float(mean_abs_shap[i])) for i in top_idx]
+        interpretability = {"method":"shap_kernel_surrogate", "top_features": top_feats}
+    except Exception as e:
+        print("SHAP not available or failed; using permutation surrogate. Error:", e)
+        interpretability = interpret_surrogate(X_train, y_train, X_test, y_test, feature_cols)
+
+    # Save summary
+    summary = {"best_model": best["model_name"], "results": results, "interpretability": interpretability}
+    with open(os.path.join(OUTPUT_DIR, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    print("Saved summary to outputs/summary.json")
+    print("Outputs saved to outputs/ directory. Files:", os.listdir(OUTPUT_DIR))
+
+
+if __name__ == "__main__":
+    main()
+
+#
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+np.random.seed(42)
+
+time_steps = 1000
+t = np.arange(time_steps)
+
+# Base signal
+feature_1 = np.sin(0.02 * t) + 0.5 * np.random.randn(time_steps)
+
+# Correlated signals
+feature_2 = feature_1 * 0.8 + 0.3 * np.random.randn(time_steps)
+feature_3 = feature_1 * 0.5 + 0.5 * np.random.randn(time_steps)
+
+# Target = future signal
+target = np.roll(feature_1, -10)   # predicting 10 steps ahead
+
+df = pd.DataFrame({
+    "feature_1": feature_1,
+    "feature_2": feature_2,
+    "feature_3": feature_3,
+    "target": target
+})
+
+df.head()
+
+#
+
+import tensorflow as tf
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import numpy as np
+
+# 1. Scaling
+scaler = StandardScaler()
+scaled = scaler.fit_transform(df)
+
+# 2. Create sequences
+def create_sequences(data, seq_length=30):
+    X, y = [], []
+    for i in range(len(data) - seq_length):
+        X.append(data[i:i+seq_length, :-1])
+        y.append(data[i+seq_length, -1])
+    return np.array(X), np.array(y)
+
+seq_length = 30
+X, y = create_sequences(scaled, seq_length)
+
+# 3. Split dataset
+X_train, X_temp, y_train, y_temp = train_test_split(X, y, test_size=0.2, shuffle=False)
+X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.5, shuffle=False)
+
+# 4. Build LSTM
+model = tf.keras.Sequential([
+    tf.keras.layers.LSTM(64, return_sequences=True),
+    tf.keras.layers.LSTM(32),
+    tf.keras.layers.Dense(1)
+])
+
+model.compile(optimizer="adam", loss="mse")
+model.summary()
+
+# 5. Train model
+history = model.fit(
+    X_train, y_train,
+    validation_data=(X_val, y_val),
+    epochs=20,
+    batch_size=32
+)
+
+#
+
+import shap
+
+explainer = shap.DeepExplainer(model, X_train[:100])
+shap_values = explainer.shap_values(X_test[:50])
+
+# Feature Importance plot
+shap.summary_plot(shap_values[0], X_test[:50], feature_names=["f1","f2","f3"])
+
+#
+
+from statsmodels.tsa.arima.model import ARIMA
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+# Train ARIMA on feature_1 only
+train_arima = df["feature_1"][:800]
+test_arima = df["feature_1"][800:]
+
+model_arima = ARIMA(train_arima, order=(5,1,0))
+fit_arima = model_arima.fit()
+
+pred = fit_arima.forecast(len(test_arima))
+
+mae = mean_absolute_error(test_arima, pred)
+rmse = np.sqrt(mean_squared_error(test_arima, pred))
+
+print("ARIMA MAE:", mae)
+print("ARIMA RMSE:", rmse)
+
